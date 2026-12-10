@@ -95,7 +95,7 @@ export const MarketplaceLeadsView: React.FC<MarketplaceLeadsViewProps> = ({
     const active = leads.filter((l) => l.status !== 'DECLINED' && l.status !== 'PURCHASED');
     const potentialProfitTotal = active.reduce((sum, l) => {
       const targetBuy = l.sellerCounterPricePhp ?? l.ourOfferPricePhp;
-      const profit = l.appraisedSellersPrice - targetBuy - l.estimatedRepairCostPhp;
+      const profit = l.appraisedSellersPrice - targetBuy;
       return sum + Math.max(0, profit);
     }, 0);
     return {
@@ -160,8 +160,8 @@ export const MarketplaceLeadsView: React.FC<MarketplaceLeadsViewProps> = ({
               fetchedPrice = data.pricePhp;
             }
             linkNotice = 'Fetched listing metadata from Facebook link.';
-          } else if (data.message) {
-            linkNotice = data.message;
+          } else if (data.message || data.error) {
+            linkNotice = data.message || data.error;
           }
         } catch {
           linkNotice =
@@ -505,15 +505,11 @@ export const MarketplaceLeadsView: React.FC<MarketplaceLeadsViewProps> = ({
           {filteredLeads.map((lead) => {
             const safeUrl = lead.fbUrl ? getSafeExternalUrl(lead.fbUrl) : null;
             const profitAtOffer =
-              lead.appraisedSellersPrice -
-              lead.ourOfferPricePhp -
-              lead.estimatedRepairCostPhp;
+              lead.appraisedSellersPrice - lead.ourOfferPricePhp;
             const activeSellerPrice = lead.sellerCounterPricePhp ?? lead.askingPricePhp;
             const profitAtSellerPrice =
               activeSellerPrice !== null
-                ? lead.appraisedSellersPrice -
-                  activeSellerPrice -
-                  lead.estimatedRepairCostPhp
+                ? lead.appraisedSellersPrice - activeSellerPrice
                 : null;
             const replyDraft = replyDrafts[lead.id] || {
               sender: 'seller' as const,

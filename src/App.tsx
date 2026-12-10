@@ -3,14 +3,41 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
-import { Bookmark, Boxes, Calculator, Link2, Table2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import type { Session } from '@supabase/supabase-js';
+import {
+  AlertCircle,
+  Bookmark,
+  Boxes,
+  Calculator,
+  Cloud,
+  Link2,
+  LogOut,
+  Table2,
+  X,
+} from 'lucide-react';
 import { AppraiseDraftState, AppraiseView } from './components/AppraiseView';
+import { AuthModal } from './components/AuthModal';
 import { InventoryView } from './components/InventoryView';
 import { MarketMatrixView } from './components/MarketMatrixView';
 import { MarketplaceLeadsView } from './components/MarketplaceLeadsView';
 import { SavedQuotesView } from './components/SavedQuotesView';
 import { PHONE_CATALOG } from './data/phoneCatalog';
+import {
+  clearSavedQuotesDb,
+  deleteInventoryItemDb,
+  deleteMarketplaceLeadDb,
+  deleteSavedQuoteDb,
+  ensureUuid,
+  fetchUserWorkspaceData,
+  insertInventoryItemDb,
+  insertMarketplaceLeadDb,
+  insertSavedQuoteDb,
+  seedCloudWorkspace,
+  updateInventoryItemDb,
+  updateMarketplaceLeadDb,
+} from './lib/presyoRepo';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 import { InventoryItem, MarketplaceLead, PhoneModel, SavedQuote } from './types';
 
 type ActiveTab = 'appraise' | 'matrix' | 'inventory' | 'leads' | 'saved';
@@ -87,6 +114,103 @@ export default function App() {
     loadJsonArray<MarketplaceLead>(LEADS_STORAGE_KEY)
   );
 
+  const [session, setSession] = useState<Session | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const userId = session?.user?.id ?? null;
+
+  const syncFromCloud = useCallback(async (uid: string) => {
+    setCloudLoading(true);
+    setSyncError(null);
+    try {
+      let cloud = await fetchUserWorkspaceData();
+      const cloudEmpty =
+        cloud.savedQuotes.length === 0 &&
+        cloud.inventory.length === 0 &&
+        cloud.leads.length === 0;
+
+      const migrationFlagKey = `presyoph_migrated_${uid}`;
+      const alreadyMigrated = (() => {
+        try {
+          return localStorage.getItem(migrationFlagKey) === '1';
+        } catch {
+          return false;
+        }
+      })();
+
+      if (cloudEmpty && !alreadyMigrated) {
+        const localQuotes = loadJsonArray<SavedQuote>(STORAGE_KEY);
+        const localInventory = loadJsonArray<InventoryItem>(INVENTORY_STORAGE_KEY);
+        const localLeads = loadJsonArray<MarketplaceLead>(LEADS_STORAGE_KEY);
+        if (
+          localQuotes.length > 0 ||
+          localInventory.length > 0 ||
+          localLeads.length > 0
+        ) {
+          await seedCloudWorkspace(uid, {
+            savedQuotes: localQuotes,
+            inventory: localInventory,
+            leads: localLeads,
+          });
+          cloud = await fetchUserWorkspaceData();
+        }
+        try {
+          localStorage.setItem(migrationFlagKey, '1');
+        } catch {
+          // Ignore storage errors
+        }
+      }
+
+      setSavedQuotes(cloud.savedQuotes);
+      setInventory(cloud.inventory);
+      setLeads(cloud.leads);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Failed to load data from Supabase.'
+      );
+    } finally {
+      setCloudLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!supabase) return;
+
+    let active = true;
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) {
+        setSyncError(error.message);
+        return;
+      }
+      setSession(data.session);
+      if (data.session?.user?.id) {
+        syncFromCloud(data.session.user.id);
+      }
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
+      setSession(nextSession);
+      if (nextSession?.user?.id) {
+        syncFromCloud(nextSession.user.id);
+      } else {
+        setSavedQuotes(loadJsonArray<SavedQuote>(STORAGE_KEY));
+        setInventory(loadJsonArray<InventoryItem>(INVENTORY_STORAGE_KEY));
+        setLeads(loadJsonArray<MarketplaceLead>(LEADS_STORAGE_KEY));
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [syncFromCloud]);
+
   useEffect(() => {
     const isDark = theme === 'dark';
     document.documentElement.classList.toggle('dark', isDark);
@@ -98,28 +222,31 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
+    if (userId) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(savedQuotes));
     } catch {
       // Ignore storage errors
     }
-  }, [savedQuotes]);
+  }, [savedQuotes, userId]);
 
   useEffect(() => {
+    if (userId) return;
     try {
       localStorage.setItem(INVENTORY_STORAGE_KEY, JSON.stringify(inventory));
     } catch {
       // Ignore storage errors
     }
-  }, [inventory]);
+  }, [inventory, userId]);
 
   useEffect(() => {
+    if (userId) return;
     try {
       localStorage.setItem(LEADS_STORAGE_KEY, JSON.stringify(leads));
     } catch {
       // Ignore storage errors
     }
-  }, [leads]);
+  }, [leads, userId]);
 
   const handleToggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -130,16 +257,46 @@ export default function App() {
     setActiveTab('appraise');
   };
 
+  const handleSignOut = async () => {
+    if (!supabase) return;
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      setSyncError(error.message);
+    }
+  };
+
   const handleSaveQuote = (quote: SavedQuote) => {
-    setSavedQuotes((prev) => [quote, ...prev]);
+    const normalized: SavedQuote = { ...quote, id: ensureUuid(quote.id) };
+    setSavedQuotes((prev) => [normalized, ...prev]);
+    if (userId) {
+      insertSavedQuoteDb(normalized, userId).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to save quote to Supabase.'
+        );
+      });
+    }
   };
 
   const handleDeleteQuote = (id: string) => {
     setSavedQuotes((prev) => prev.filter((q) => q.id !== id));
+    if (userId) {
+      deleteSavedQuoteDb(id).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to delete quote from Supabase.'
+        );
+      });
+    }
   };
 
   const handleClearQuotes = () => {
     setSavedQuotes([]);
+    if (userId) {
+      clearSavedQuotesDb(userId).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to clear quotes in Supabase.'
+        );
+      });
+    }
   };
 
   const handleAddInventoryItem = (
@@ -148,24 +305,44 @@ export default function App() {
     const now = new Date().toISOString();
     const created: InventoryItem = {
       ...item,
-      id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: ensureUuid(),
       createdAt: now,
       updatedAt: now,
     };
     setInventory((prev) => [created, ...prev]);
+    if (userId) {
+      insertInventoryItemDb(created, userId).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to add inventory item to Supabase.'
+        );
+      });
+    }
   };
 
   const handleUpdateInventoryItem = (id: string, patch: Partial<InventoryItem>) => {
     const now = new Date().toISOString();
+    const nextPatch = { ...patch, updatedAt: now };
     setInventory((prev) =>
-      prev.map((item) =>
-        item.id === id ? { ...item, ...patch, updatedAt: now } : item
-      )
+      prev.map((item) => (item.id === id ? { ...item, ...nextPatch } : item))
     );
+    if (userId) {
+      updateInventoryItemDb(id, nextPatch).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to update inventory item in Supabase.'
+        );
+      });
+    }
   };
 
   const handleDeleteInventoryItem = (id: string) => {
     setInventory((prev) => prev.filter((item) => item.id !== id));
+    if (userId) {
+      deleteInventoryItemDb(id).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to delete inventory item from Supabase.'
+        );
+      });
+    }
   };
 
   const handleExecuteSwap = (params: {
@@ -176,27 +353,42 @@ export default function App() {
     const now = new Date().toISOString();
     const created: InventoryItem = {
       ...params.newUnit,
-      id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: ensureUuid(),
       createdAt: now,
       updatedAt: now,
     };
+    const soldItem = inventory.find((item) => item.id === params.soldInventoryId);
+    const soldNotes = soldItem
+      ? [soldItem.notes, `Swapped toward ${params.newUnit.deviceName}`]
+          .filter(Boolean)
+          .join(' · ')
+      : `Swapped toward ${params.newUnit.deviceName}`;
+
+    const soldPatch: Partial<InventoryItem> = {
+      status: 'SOLD',
+      soldPricePhp: params.swapValuationPhp,
+      soldAt: now,
+      updatedAt: now,
+      notes: soldNotes,
+    };
+
     setInventory((prev) => [
       created,
       ...prev.map((item) =>
-        item.id === params.soldInventoryId
-          ? {
-              ...item,
-              status: 'SOLD' as const,
-              soldPricePhp: params.swapValuationPhp,
-              soldAt: now,
-              updatedAt: now,
-              notes: [item.notes, `Swapped toward ${params.newUnit.deviceName}`]
-                .filter(Boolean)
-                .join(' · '),
-            }
-          : item
+        item.id === params.soldInventoryId ? { ...item, ...soldPatch } : item
       ),
     ]);
+
+    if (userId) {
+      Promise.all([
+        insertInventoryItemDb(created, userId),
+        updateInventoryItemDb(params.soldInventoryId, soldPatch),
+      ]).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to sync swap transaction to Supabase.'
+        );
+      });
+    }
   };
 
   const handleAddLead = (
@@ -205,22 +397,44 @@ export default function App() {
     const now = new Date().toISOString();
     const created: MarketplaceLead = {
       ...lead,
-      id: `lead-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: ensureUuid(),
       createdAt: now,
       updatedAt: now,
     };
     setLeads((prev) => [created, ...prev]);
+    if (userId) {
+      insertMarketplaceLeadDb(created, userId).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to add FB lead to Supabase.'
+        );
+      });
+    }
   };
 
   const handleUpdateLead = (id: string, patch: Partial<MarketplaceLead>) => {
     const now = new Date().toISOString();
+    const nextPatch = { ...patch, updatedAt: now };
     setLeads((prev) =>
-      prev.map((l) => (l.id === id ? { ...l, ...patch, updatedAt: now } : l))
+      prev.map((l) => (l.id === id ? { ...l, ...nextPatch } : l))
     );
+    if (userId) {
+      updateMarketplaceLeadDb(id, nextPatch).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to update FB lead in Supabase.'
+        );
+      });
+    }
   };
 
   const handleDeleteLead = (id: string) => {
     setLeads((prev) => prev.filter((l) => l.id !== id));
+    if (userId) {
+      deleteMarketplaceLeadDb(id).catch((err) => {
+        setSyncError(
+          err instanceof Error ? err.message : 'Failed to delete FB lead from Supabase.'
+        );
+      });
+    }
   };
 
   const handleMoveLeadToInventory = (
@@ -416,8 +630,41 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Cloud Sync + Primary Action */}
+          <div className="flex items-center gap-2 shrink-0">
+            {isSupabaseConfigured && (
+              session ? (
+                <div className="flex items-center gap-1.5">
+                  <span
+                    title={`Synced to Supabase as ${session.user.email ?? 'signed-in user'}`}
+                    className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-medium max-w-[170px] truncate"
+                  >
+                    <Cloud className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {cloudLoading ? 'Syncing...' : session.user.email ?? 'Synced'}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    title="Sign out of Supabase sync"
+                    className="min-h-[40px] px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">Sign Out</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="min-h-[40px] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>Sign In</span>
+                </button>
+              )
+            )}
             <button
               type="button"
               onClick={handleResetDraft}
@@ -428,6 +675,25 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {syncError && (
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-3">
+          <div className="flex items-center justify-between gap-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">Supabase sync error: {syncError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              aria-label="Dismiss sync error"
+              className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Area */}
       <main className="flex-1 pb-20 md:pb-12">
@@ -575,6 +841,10 @@ export default function App() {
           </button>
         </div>
       </nav>
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+      />
     </div>
   );
 }

@@ -370,11 +370,19 @@ async function startServer() {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const patterns = [
       new RegExp(
-        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["'][^>]*>`,
+        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content="([^"]*)"[^>]*>`,
         'i'
       ),
       new RegExp(
-        `<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["'][^>]*>`,
+        `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content='([^']*)'[^>]*>`,
+        'i'
+      ),
+      new RegExp(
+        `<meta[^>]+content="([^"]*)"[^>]+(?:property|name)=["']${escaped}["'][^>]*>`,
+        'i'
+      ),
+      new RegExp(
+        `<meta[^>]+content='([^']*)'[^>]+(?:property|name)=["']${escaped}["'][^>]*>`,
         'i'
       ),
     ];
@@ -385,6 +393,165 @@ async function startServer() {
       }
     }
     return '';
+  }
+
+  interface FbFetchAttemptResult {
+    reachable: boolean;
+    redirectBlocked: boolean;
+    loginBlocked: boolean;
+    title: string;
+    description: string;
+    pricePhp: number | null;
+    extractedText: string;
+    resolvedUrl: string;
+  }
+
+  async function fetchFacebookListingWithUa(
+    initialUrl: URL,
+    userAgent: string
+  ): Promise<FbFetchAttemptResult> {
+    let currentUrl = initialUrl;
+    let response: Response | null = null;
+
+    for (let hop = 0; hop < 6; hop++) {
+      response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          'User-Agent': userAgent,
+          Accept: 'text/html,application/xhtml+xml',
+          'Accept-Language': 'en-PH,en;q=0.9',
+        },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) break;
+        const resolved = new URL(location, currentUrl);
+        const validatedRedirect = validateFacebookUrl(resolved.toString());
+        if (!validatedRedirect) {
+          return {
+            reachable: false,
+            redirectBlocked: true,
+            loginBlocked: true,
+            title: '',
+            description: '',
+            pricePhp: null,
+            extractedText: '',
+            resolvedUrl: currentUrl.toString(),
+          };
+        }
+        currentUrl = validatedRedirect;
+        continue;
+      }
+      break;
+    }
+
+    if (!response) {
+      return {
+        reachable: false,
+        redirectBlocked: false,
+        loginBlocked: true,
+        title: '',
+        description: '',
+        pricePhp: null,
+        extractedText: '',
+        resolvedUrl: currentUrl.toString(),
+      };
+    }
+
+    const rawHtml = (await response.text()).slice(0, 1_000_000);
+    const ogTitle = extractMetaContent(rawHtml, 'og:title');
+    const ogDesc =
+      extractMetaContent(rawHtml, 'og:description') ||
+      extractMetaContent(rawHtml, 'description');
+    const metaPrice = extractMetaContent(rawHtml, 'product:price:amount');
+    const ogUrl = extractMetaContent(rawHtml, 'og:url');
+    const titleMatch = rawHtml.match(/<title[^>]*>([^<]*)<\/title>/i);
+    const htmlTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]).trim() : '';
+
+    // Also check JSON snippets embedded in public Marketplace HTML
+    const listingTitleJson = rawHtml.match(
+      /"marketplace_listing_title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/
+    );
+    const priceAmountJson = rawHtml.match(
+      /"formatted_amount"\s*:\s*\{"text"\s*:\s*"([^"\\]+)"/
+    );
+
+    const bestTitle =
+      ogTitle ||
+      (listingTitleJson
+        ? decodeHtmlEntities(
+            listingTitleJson[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
+              String.fromCharCode(parseInt(h, 16))
+            )
+          )
+        : '') ||
+      htmlTitle;
+
+    const combinedMeta = [bestTitle, ogDesc, priceAmountJson?.[1] || metaPrice]
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+
+    const lowerCheck = combinedMeta.toLowerCase();
+    const isGenericOrError =
+      !combinedMeta ||
+      /^(?:error\s*)?facebook$/i.test(bestTitle.trim()) ||
+      (/^error\b/i.test(bestTitle.trim()) && !ogDesc && !listingTitleJson) ||
+      /log\s*in\s*(?:to|or)\s*(?:facebook|sign\s*up)|you\s*must\s*log\s*in/i.test(
+        lowerCheck
+      ) ||
+      (/log\s*in\s*to\s*facebook/i.test(rawHtml) && !ogDesc && !listingTitleJson);
+
+    if (isGenericOrError) {
+      return {
+        reachable: true,
+        redirectBlocked: false,
+        loginBlocked: true,
+        title: '',
+        description: '',
+        pricePhp: null,
+        extractedText: '',
+        resolvedUrl: ogUrl || currentUrl.toString(),
+      };
+    }
+
+    let pricePhp: number | null = null;
+    const explicitPriceSource = priceAmountJson?.[1] || metaPrice;
+    if (explicitPriceSource) {
+      const numericPrice = explicitPriceSource.replace(/,/g, '').match(/(\d{3,6})/);
+      if (numericPrice) {
+        const parsedPrice = Number(numericPrice[1]);
+        if (parsedPrice >= 1000 && parsedPrice <= 300000) {
+          pricePhp = parsedPrice;
+        }
+      }
+    } else {
+      const kMatch = combinedMeta.match(/(?:₱|php|p)?\s*(\d{1,3}(?:\.\d{1,2})?)\s*k\b/i);
+      const phpMatch = combinedMeta.match(
+        /(?:₱|php)\s*(\d{1,3}(?:,\d{3})+|\d{4,6})\b/i
+      );
+      if (kMatch) {
+        const parsed = Math.round(Number(kMatch[1]) * 1000);
+        if (parsed >= 1500 && parsed <= 300000) pricePhp = parsed;
+      } else if (phpMatch) {
+        const parsed = Number(phpMatch[1].replace(/,/g, ''));
+        if (parsed >= 1500 && parsed <= 300000) pricePhp = parsed;
+      }
+    }
+
+    return {
+      reachable: true,
+      redirectBlocked: false,
+      loginBlocked: false,
+      title: bestTitle,
+      description: ogDesc,
+      pricePhp,
+      extractedText: combinedMeta,
+      resolvedUrl: ogUrl || currentUrl.toString(),
+    };
   }
 
   app.post('/api/fetch-fb-listing', async (req, res) => {
@@ -402,134 +569,50 @@ async function startServer() {
     }
 
     try {
-      let currentUrl = initialUrl;
-      let response: Response | null = null;
+      const candidateUrls: URL[] = [initialUrl];
+      if (initialUrl.hostname.toLowerCase() === 'm.facebook.com') {
+        const desktopUrl = new URL(initialUrl.toString());
+        desktopUrl.hostname = 'www.facebook.com';
+        candidateUrls.push(desktopUrl);
+      }
 
-      for (let hop = 0; hop < 3; hop++) {
-        response = await fetch(currentUrl.toString(), {
-          method: 'GET',
-          redirect: 'manual',
-          signal: AbortSignal.timeout(8000),
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
-            Accept: 'text/html,application/xhtml+xml',
-            'Accept-Language': 'en-PH,en;q=0.9',
-          },
-        });
+      const userAgents = [
+        'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+        'WhatsApp/2.23.20.0 A',
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      ];
 
-        if (response.status >= 300 && response.status < 400) {
-          const location = response.headers.get('location');
-          if (!location) break;
-          const resolved = new URL(location, currentUrl);
-          const validatedRedirect = validateFacebookUrl(resolved.toString());
-          if (!validatedRedirect) {
+      let lastResult: FbFetchAttemptResult | null = null;
+      for (const candidate of candidateUrls) {
+        for (const ua of userAgents) {
+          const result = await fetchFacebookListingWithUa(candidate, ua);
+          lastResult = result;
+          if (!result.loginBlocked && result.extractedText) {
             res.json({
-              reachable: false,
-              loginBlocked: true,
-              title: '',
-              description: '',
-              pricePhp: null,
-              extractedText: '',
-              message:
-                'Facebook redirected to a login or restricted page. Paste the listing caption or screenshot below to auto-appraise it.',
+              reachable: true,
+              loginBlocked: false,
+              title: result.title,
+              description: result.description,
+              pricePhp: result.pricePhp,
+              extractedText: result.extractedText,
+              resolvedUrl: result.resolvedUrl,
+              message: 'Public Facebook Marketplace details extracted.',
             });
             return;
           }
-          currentUrl = validatedRedirect;
-          continue;
-        }
-        break;
-      }
-
-      if (!response) {
-        res.json({
-          reachable: false,
-          loginBlocked: true,
-          title: '',
-          description: '',
-          pricePhp: null,
-          extractedText: '',
-          message:
-            'Could not reach Facebook Marketplace. Paste the listing caption or screenshot below to auto-appraise it.',
-        });
-        return;
-      }
-
-      const rawHtml = (await response.text()).slice(0, 1_000_000);
-      const ogTitle = extractMetaContent(rawHtml, 'og:title');
-      const ogDesc =
-        extractMetaContent(rawHtml, 'og:description') ||
-        extractMetaContent(rawHtml, 'description');
-      const metaPrice = extractMetaContent(rawHtml, 'product:price:amount');
-      const titleMatch = rawHtml.match(/<title[^>]*>([^<]*)<\/title>/i);
-      const htmlTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]).trim() : '';
-
-      // Also check JSON snippets embedded in public Marketplace HTML
-      const listingTitleJson = rawHtml.match(
-        /"marketplace_listing_title"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/
-      );
-      const priceAmountJson = rawHtml.match(
-        /"formatted_amount"\s*:\s*\{"text"\s*:\s*"([^"\\]+)"/
-      );
-
-      const bestTitle =
-        ogTitle ||
-        (listingTitleJson
-          ? decodeHtmlEntities(
-              listingTitleJson[1].replace(/\\u([0-9a-fA-F]{4})/g, (_, h) =>
-                String.fromCharCode(parseInt(h, 16))
-              )
-            )
-          : '') ||
-        htmlTitle;
-
-      const combinedMeta = [bestTitle, ogDesc, priceAmountJson?.[1] || metaPrice]
-        .filter(Boolean)
-        .join('\n')
-        .trim();
-
-      const lowerCheck = combinedMeta.toLowerCase();
-      const isGenericLogin =
-        !combinedMeta ||
-        /^facebook$/i.test(bestTitle.trim()) ||
-        /log\s*in\s*(?:to|or)\s*(?:facebook|sign\s*up)|you\s*must\s*log\s*in/i.test(
-          lowerCheck
-        ) ||
-        (/log\s*in\s*to\s*facebook/i.test(rawHtml) && !ogDesc && !listingTitleJson);
-
-      if (isGenericLogin) {
-        res.json({
-          reachable: true,
-          loginBlocked: true,
-          title: '',
-          description: '',
-          pricePhp: null,
-          extractedText: '',
-          message:
-            'Facebook requires a login to view this Marketplace item from the server. Your link is saved — paste the listing caption or screenshot below to auto-appraise it.',
-        });
-        return;
-      }
-
-      let pricePhp: number | null = null;
-      const priceSource = priceAmountJson?.[1] || metaPrice || combinedMeta;
-      const numericPrice = priceSource.replace(/,/g, '').match(/(\d{3,6})/);
-      if (numericPrice) {
-        const parsedPrice = Number(numericPrice[1]);
-        if (parsedPrice >= 1000 && parsedPrice <= 300000) {
-          pricePhp = parsedPrice;
         }
       }
 
       res.json({
-        reachable: true,
-        loginBlocked: false,
-        title: bestTitle,
-        description: ogDesc,
-        pricePhp,
-        extractedText: combinedMeta,
-        message: 'Public Facebook Marketplace details extracted.',
+        reachable: lastResult?.reachable ?? false,
+        loginBlocked: true,
+        title: '',
+        description: '',
+        pricePhp: null,
+        extractedText: '',
+        message: lastResult?.redirectBlocked
+          ? 'Facebook redirected to a login or restricted page. Paste the listing caption or screenshot below to auto-appraise it.'
+          : 'Facebook requires a login to view this Marketplace item from the server. Your link is saved — paste the listing caption or screenshot below to auto-appraise it.',
       });
     } catch {
       res.json({

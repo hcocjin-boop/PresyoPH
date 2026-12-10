@@ -472,7 +472,7 @@ function extractCosmeticGrade(text: string): CosmeticGrade {
     return 'ROUGH';
   }
   if (
-    /may\s*dents?|may\s*gasgas|scratches|bawal\s*sa\s*maarte|honest\s*issue|visible\s*wear|\b(?:7|7\.5|8|8\.5)\/10\b|\bfair\b/i.test(
+    /may\s*dents?|may\s*gasgas|scratches|bawal\s*sa\s*maarte|visible\s*wear|\b(?:7|7\.5|8|8\.5)\/10\b|\bfair\b/i.test(
       lower
     )
   ) {
@@ -562,7 +562,11 @@ function extractIssues(text: string): IssueKey[] {
   if (/no\s*true\s*tone|true\s*tone\s*missing|walang\s*true\s*tone/i.test(lower)) {
     issues.add('TRUE_TONE_MISSING');
   }
-  if (/camera\s*shake|shaking\s*cam|ois\s*issue|dust\s*spot|blurry\s*cam|basag\s*lens|cracked\s*lens/i.test(lower)) {
+  if (
+    /camera\s*shake|shaking\s*cam|ois\s*issue|dust\s*spot|blurry\s*cam|basag\s*lens|cracked\s*lens|(?:0\.5|1x|2x|3x|5x|front|back|rear|main|wide|ultrawide)?\s*cam(?:era)?\s*(?:issue|not\s*working|broken|black)/i.test(
+      lower
+    )
+  ) {
     issues.add('CAMERA_SHAKE_OR_SPOT');
   }
   if (/wifi\s*greyed|no\s*wifi|wifi\s*issue|bluetooth\s*(?:issue|greyed)|bt\s*greyed/i.test(lower)) {
