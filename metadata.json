@@ -1,0 +1,8 @@
+{
+  "name": "PresyoPH",
+  "description": "Precision Philippine smartphone price appraiser for iPhone XR to latest iPhones and all Android devices with battery health, replaced parts, and repair deductions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
