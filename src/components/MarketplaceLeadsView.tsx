@@ -237,6 +237,8 @@ export const MarketplaceLeadsView: React.FC<MarketplaceLeadsViewProps> = ({
       const ourOfferPricePhp =
         parsedCustomOffer > 0
           ? parsedCustomOffer
+          : appraisedBuyersPrice > 0 && askingPricePhp !== null
+          ? Math.min(appraisedBuyersPrice, askingPricePhp)
           : appraisedBuyersPrice > 0
           ? appraisedBuyersPrice
           : askingPricePhp ?? 0;
