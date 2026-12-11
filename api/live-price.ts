@@ -16,7 +16,7 @@ const DESKTOP_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 const PHP_PRICE_RE =
-  /₱\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})|PHP\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})/gi;
+  /(?:₱|PHP|\bP)\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})\b/gi;
 
 const EXCLUDED_KEYWORDS_RE =
   /\b(bypass|icloud|mdm|for\s*parts|basag|cracked|issue|no\s*face\s*id|downpayment|dp\s*only|monthly|installment|brand\s*new|sealed|power\s*mac|beyond\s*the\s*box|case\s*only|tempered|box\s*only)\b/i;
@@ -48,7 +48,7 @@ function extractValidPhpPrice(
   PHP_PRICE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = PHP_PRICE_RE.exec(text)) !== null) {
-    const rawNum = (match[1] || match[2] || '').replace(/,/g, '');
+    const rawNum = (match[1] || '').replace(/,/g, '');
     const parsed = Number(rawNum);
     if (
       Number.isFinite(parsed) &&
@@ -141,7 +141,7 @@ async function fetchTier1DuckDuckGo(
 }
 
 async function fetchTier2TavilyKeyless(
-  query: string,
+  searchQuery: string,
   fallbackBase: number,
   apiKey?: string
 ): Promise<LiveMarketComp[]> {
@@ -159,7 +159,7 @@ async function fetchTier2TavilyKeyless(
     signal: AbortSignal.timeout(7000),
     headers,
     body: JSON.stringify({
-      query: `site:carousell.ph ${query} openline php`,
+      query: searchQuery,
       max_results: 8,
     }),
   });
@@ -176,11 +176,19 @@ async function fetchTier2TavilyKeyless(
     const url = (item.url ?? '').trim();
     const price = extractValidPhpPrice(`${title} ${content}`, fallbackBase);
     if (price !== null && title) {
+      let source = 'PH Market';
+      try {
+        const host = new URL(url).hostname.replace(/^www\./, '');
+        if (host.includes('carousell')) source = 'Carousell PH';
+        else if (host) source = host;
+      } catch {
+        // Keep default source
+      }
       comps.push({
         title,
         price,
         url,
-        source: 'Carousell PH',
+        source,
       });
     }
   }
@@ -256,26 +264,38 @@ export async function fetchLivePhPrice(params: {
     // Fall through to Tier 2
   }
 
-  // Tier 2: Keyless Tavily
-  try {
-    const tavilyComps = await fetchTier2TavilyKeyless(query, fallbackBase);
-    if (tavilyComps.length >= 2) {
-      return {
-        mintBase: computeMedianRounded100(tavilyComps.map((c) => c.price)),
-        comps: tavilyComps,
-        source: 'tavily',
-        fetchedAt,
-      };
+  // Tier 2: Keyless Tavily (broadened queries)
+  const tavilyQueries = [
+    `site:carousell.ph ${query} php`,
+    `${query} secondhand price philippines php`,
+    `site:carousell.ph ${params.brand} ${params.model} php`,
+  ];
+
+  for (const tq of tavilyQueries) {
+    try {
+      const tavilyComps = await fetchTier2TavilyKeyless(tq, fallbackBase);
+      if (tavilyComps.length >= 2) {
+        return {
+          mintBase: computeMedianRounded100(tavilyComps.map((c) => c.price)),
+          comps: tavilyComps,
+          source: 'tavily',
+          fetchedAt,
+        };
+      }
+    } catch {
+      // Try next query
     }
-  } catch {
-    // Fall through to Tier 3
   }
 
   // Tier 3: Optional Free-Tier Env Keys (TAVILY_API_KEY / EXA_API_KEY)
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   if (tavilyKey) {
     try {
-      const comps = await fetchTier2TavilyKeyless(query, fallbackBase, tavilyKey);
+      const comps = await fetchTier2TavilyKeyless(
+        `site:carousell.ph ${query} php`,
+        fallbackBase,
+        tavilyKey
+      );
       if (comps.length >= 2) {
         return {
           mintBase: computeMedianRounded100(comps.map((c) => c.price)),
