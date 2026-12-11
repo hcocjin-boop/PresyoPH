@@ -132,27 +132,41 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
-  app.post('/api/live-price', async (req, res) => {
-    const brand = typeof req.body?.brand === 'string' ? req.body.brand.trim() : '';
-    const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
-    const storage =
-      typeof req.body?.storage === 'string' ? req.body.storage.trim() : '';
+  app.get('/api/live-price', async (req, res) => {
+    const pick = (key: string): string => {
+      const val = req.query?.[key];
+      return Array.isArray(val)
+        ? String(val[0] ?? '').trim()
+        : String(val ?? '').trim();
+    };
+
+    const brand = pick('brand');
+    const model = pick('model');
+    const storage = pick('storage');
+    const fallbackBase = Number(pick('fallbackBase')) || 0;
+    const isRefresh = pick('refresh') === '1';
 
     if (!brand || !model || !storage) {
       res.status(400).json({ error: 'brand, model, and storage are required.' });
       return;
     }
 
-    try {
-      const result = await fetchLivePhPrice({ brand, model, storage });
-      res.json(result);
-    } catch (err) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : 'Failed to fetch live PH market price.';
-      res.status(502).json({ error: message });
+    if (!isRefresh) {
+      res.setHeader(
+        'Cache-Control',
+        'public, s-maxage=86400, stale-while-revalidate=43200'
+      );
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
     }
+
+    const result = await fetchLivePhPrice({
+      brand,
+      model,
+      storage,
+      fallbackBase,
+    });
+    res.json(result);
   });
 
   app.post('/api/appraise-listing', async (req, res) => {

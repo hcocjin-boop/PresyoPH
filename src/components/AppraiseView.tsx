@@ -47,18 +47,18 @@ import { ThemeToggle } from './ThemeToggle';
 interface LiveMarketComp {
   title: string;
   price: number;
-  condition: string;
-  source: string;
   url: string;
+  source: string;
 }
 
 interface LivePriceCacheEntry {
   mintBase: number;
   comps: LiveMarketComp[];
+  source: 'duckduckgo' | 'tavily' | 'exa' | 'fallback';
   fetchedAt: string;
 }
 
-const LIVE_PRICE_CACHE_TTL_MS = 60 * 60 * 1000;
+const LIVE_PRICE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function getLivePriceCacheKey(brand: string, model: string, storage: string): string {
   return `presyoph_live_price_v1:${brand.toLowerCase()}:${model.toLowerCase()}:${storage.toLowerCase()}`;
@@ -200,6 +200,13 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
   const [livePriceError, setLivePriceError] = useState<string | null>(null);
   const [compsExpanded, setCompsExpanded] = useState(false);
 
+  const staticBasePrice = useMemo(() => {
+    const found =
+      activeModel.storages.find((s) => s.size === activeStorageSize) ||
+      activeModel.storages[0];
+    return found?.baseMarketPricePhp ?? 0;
+  }, [activeModel, activeStorageSize]);
+
   const fetchLivePrice = useCallback(
     async (forceRefresh = false) => {
       const brand = activeModel.brand;
@@ -208,7 +215,13 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
       if (!brand || !modelName || !storage) return;
 
       const cacheKey = getLivePriceCacheKey(brand, modelName, storage);
-      if (!forceRefresh) {
+      if (forceRefresh) {
+        try {
+          localStorage.removeItem(cacheKey);
+        } catch {
+          // Ignore storage errors
+        }
+      } else {
         const cached = readLivePriceCache(cacheKey);
         if (cached) {
           setLivePriceData(cached);
@@ -221,11 +234,16 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
       setLivePriceError(null);
 
       try {
-        const resp = await fetch('/api/live-price', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ brand, model: modelName, storage }),
+        const qs = new URLSearchParams({
+          brand,
+          model: modelName,
+          storage,
+          fallbackBase: String(staticBasePrice),
         });
+        if (forceRefresh) {
+          qs.set('refresh', '1');
+        }
+        const resp = await fetch(`/api/live-price?${qs.toString()}`);
         const data = await resp.json();
         if (!resp.ok || typeof data?.mintBase !== 'number') {
           throw new Error(data?.error || 'Live price unavailable');
@@ -233,6 +251,7 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
         const entry: LivePriceCacheEntry = {
           mintBase: data.mintBase,
           comps: Array.isArray(data.comps) ? data.comps : [],
+          source: data.source || 'fallback',
           fetchedAt:
             typeof data.fetchedAt === 'string'
               ? data.fetchedAt
@@ -249,7 +268,7 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
         setLivePriceLoading(false);
       }
     },
-    [activeModel.brand, activeModel.name, activeStorageSize]
+    [activeModel.brand, activeModel.name, activeStorageSize, staticBasePrice]
   );
 
   useEffect(() => {
@@ -596,14 +615,14 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
             className={`inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
               livePriceLoading
                 ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300'
-                : livePriceData
+                : livePriceData && livePriceData.source !== 'fallback'
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
             }`}
           >
             {livePriceLoading
               ? 'Updating...'
-              : livePriceData
+              : livePriceData && livePriceData.source !== 'fallback'
               ? `Live PH Market · ${new Date(
                   livePriceData.fetchedAt
                 ).toLocaleTimeString('en-PH', {
@@ -709,9 +728,7 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 mt-1 text-slate-500 dark:text-slate-400">
-                        <span className="truncate">
-                          {comp.source} · {comp.condition}
-                        </span>
+                        <span className="truncate">{comp.source}</span>
                         {comp.url && (
                           <a
                             href={comp.url}

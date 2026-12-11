@@ -1,21 +1,66 @@
-import { GoogleGenAI, Type } from '@google/genai';
-
 export interface LiveMarketComp {
   title: string;
   price: number;
-  condition: string;
-  source: string;
   url: string;
+  source: string;
 }
 
 export interface LivePriceResponse {
   mintBase: number;
   comps: LiveMarketComp[];
+  source: 'duckduckgo' | 'tavily' | 'exa' | 'fallback';
   fetchedAt: string;
 }
 
+const DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+const PHP_PRICE_RE =
+  /₱\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})|PHP\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})/gi;
+
 const EXCLUDED_KEYWORDS_RE =
-  /\b(downpayment|dp\b|installment|monthly|home\s*credit|spaylater|bypass|icloud\s*lock|mdm|gpp|semi[\s-]?fu|cracked|broken|green\s*line|pink\s*line|lcd\s*issue|for\s*parts|salvage|brand\s*new|sealed|bnew)\b/i;
+  /\b(bypass|icloud|mdm|for\s*parts|basag|cracked|issue|no\s*face\s*id|downpayment|dp\s*only|monthly|installment|brand\s*new|sealed|power\s*mac|beyond\s*the\s*box|case\s*only|tempered|box\s*only)\b/i;
+
+function decodeHtml(input: string): string {
+  return input
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#8369;|&\#x20b1;/gi, '₱')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractValidPhpPrice(
+  text: string,
+  fallbackBase: number
+): number | null {
+  if (EXCLUDED_KEYWORDS_RE.test(text)) {
+    return null;
+  }
+
+  const minPrice = fallbackBase > 0 ? fallbackBase * 0.55 : 1000;
+  const maxPrice = fallbackBase > 0 ? fallbackBase * 1.45 : 300000;
+
+  PHP_PRICE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = PHP_PRICE_RE.exec(text)) !== null) {
+    const rawNum = (match[1] || match[2] || '').replace(/,/g, '');
+    const parsed = Number(rawNum);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= 1000 &&
+      parsed >= minPrice &&
+      parsed <= maxPrice
+    ) {
+      return Math.round(parsed);
+    }
+  }
+  return null;
+}
 
 function computeMedianRounded100(prices: number[]): number {
   const sorted = [...prices].sort((a, b) => a - b);
@@ -27,139 +72,289 @@ function computeMedianRounded100(prices: number[]): number {
   return Math.max(500, Math.round(median / 100) * 100);
 }
 
-function sanitizeComps(rawComps: unknown): LiveMarketComp[] {
-  if (!Array.isArray(rawComps)) return [];
-  const valid: LiveMarketComp[] = [];
-
-  for (const item of rawComps) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
-    const condition =
-      typeof obj.condition === 'string' ? obj.condition.trim() : 'Used / Good';
-    const source =
-      typeof obj.source === 'string' ? obj.source.trim() : 'Carousell PH';
-    const url = typeof obj.url === 'string' ? obj.url.trim() : '';
-    const price = Number(obj.price);
-
-    if (!title || !Number.isFinite(price) || price < 1000 || price > 300000) {
-      continue;
+function normalizeDdgUrl(rawHref: string): string {
+  try {
+    if (rawHref.startsWith('//')) {
+      rawHref = `https:${rawHref}`;
     }
-    if (EXCLUDED_KEYWORDS_RE.test(`${title} ${condition}`)) {
-      continue;
+    const u = new URL(rawHref, 'https://html.duckduckgo.com');
+    const uddg = u.searchParams.get('uddg');
+    if (uddg && (uddg.startsWith('http://') || uddg.startsWith('https://'))) {
+      return uddg;
     }
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.toString();
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return '';
+}
 
-    valid.push({
-      title,
-      price: Math.round(price),
-      condition,
-      source,
-      url: url.startsWith('http://') || url.startsWith('https://') ? url : '',
-    });
+async function fetchTier1DuckDuckGo(
+  query: string,
+  fallbackBase: number
+): Promise<LiveMarketComp[]> {
+  const url = `https://html.duckduckgo.com/html/?q=site%3Acarousell.ph+${encodeURIComponent(
+    query
+  )}+php`;
+  const resp = await fetch(url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(7000),
+    headers: {
+      'User-Agent': DESKTOP_USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'en-PH,en;q=0.9',
+    },
+  });
+
+  if (!resp.ok) return [];
+  const html = await resp.text();
+  const comps: LiveMarketComp[] = [];
+
+  const resultBlocks = html.split(/<div[^>]+class="[^"]*result\b[^"]*"[^>]*>/i);
+  for (const block of resultBlocks.slice(1, 15)) {
+    const titleMatch = block.match(
+      /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i
+    );
+    if (!titleMatch) continue;
+
+    const href = normalizeDdgUrl(titleMatch[1]);
+    const title = decodeHtml(titleMatch[2]);
+    const snippetMatch = block.match(
+      /<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>|<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/div>/i
+    );
+    const snippet = decodeHtml(snippetMatch?.[1] || snippetMatch?.[2] || '');
+    const price = extractValidPhpPrice(`${title} ${snippet}`, fallbackBase);
+
+    if (price !== null && title) {
+      comps.push({
+        title,
+        price,
+        url: href,
+        source: 'Carousell PH',
+      });
+    }
   }
 
-  return valid.slice(0, 5);
+  return comps.slice(0, 6);
+}
+
+async function fetchTier2TavilyKeyless(
+  query: string,
+  fallbackBase: number,
+  apiKey?: string
+): Promise<LiveMarketComp[]> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  } else {
+    headers['X-Tavily-Access-Mode'] = 'keyless';
+  }
+
+  const resp = await fetch('https://api.tavily.com/search', {
+    method: 'POST',
+    signal: AbortSignal.timeout(7000),
+    headers,
+    body: JSON.stringify({
+      query: `site:carousell.ph ${query} openline php`,
+      max_results: 8,
+    }),
+  });
+
+  if (!resp.ok) return [];
+  const data = (await resp.json()) as {
+    results?: Array<{ title?: string; url?: string; content?: string }>;
+  };
+
+  const comps: LiveMarketComp[] = [];
+  for (const item of data.results ?? []) {
+    const title = (item.title ?? '').trim();
+    const content = (item.content ?? '').trim();
+    const url = (item.url ?? '').trim();
+    const price = extractValidPhpPrice(`${title} ${content}`, fallbackBase);
+    if (price !== null && title) {
+      comps.push({
+        title,
+        price,
+        url,
+        source: 'Carousell PH',
+      });
+    }
+  }
+
+  return comps.slice(0, 6);
+}
+
+async function fetchTier3Exa(
+  query: string,
+  fallbackBase: number,
+  apiKey: string
+): Promise<LiveMarketComp[]> {
+  const resp = await fetch('https://api.exa.ai/search', {
+    method: 'POST',
+    signal: AbortSignal.timeout(7000),
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      query: `site:carousell.ph ${query} openline php`,
+      numResults: 8,
+      contents: { text: { maxCharacters: 400 } },
+    }),
+  });
+
+  if (!resp.ok) return [];
+  const data = (await resp.json()) as {
+    results?: Array<{ title?: string; url?: string; text?: string }>;
+  };
+
+  const comps: LiveMarketComp[] = [];
+  for (const item of data.results ?? []) {
+    const title = (item.title ?? '').trim();
+    const text = (item.text ?? '').trim();
+    const url = (item.url ?? '').trim();
+    const price = extractValidPhpPrice(`${title} ${text}`, fallbackBase);
+    if (price !== null && title) {
+      comps.push({
+        title,
+        price,
+        url,
+        source: 'Carousell PH',
+      });
+    }
+  }
+
+  return comps.slice(0, 6);
 }
 
 export async function fetchLivePhPrice(params: {
   brand: string;
   model: string;
   storage: string;
+  fallbackBase: number;
 }): Promise<LivePriceResponse> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured.');
+  const query = `${params.brand} ${params.model} ${params.storage}`.trim();
+  const fallbackBase = Number(params.fallbackBase) || 0;
+  const fetchedAt = new Date().toISOString();
+
+  // Tier 1: Keyless DuckDuckGo HTML
+  try {
+    const ddgComps = await fetchTier1DuckDuckGo(query, fallbackBase);
+    if (ddgComps.length >= 2) {
+      return {
+        mintBase: computeMedianRounded100(ddgComps.map((c) => c.price)),
+        comps: ddgComps,
+        source: 'duckduckgo',
+        fetchedAt,
+      };
+    }
+  } catch {
+    // Fall through to Tier 2
   }
 
-  const queryLabel = `${params.brand} ${params.model} ${params.storage}`.trim();
-  const ai = new GoogleGenAI({ apiKey });
-
-  const prompt = `Search for active secondhand / used listings in the Philippines (in PHP) for "${queryLabel}", prioritizing site:carousell.ph and Philippine secondhand phone listings.
-
-Strictly EXCLUDE:
-- Placeholder prices under PHP 1,000 (e.g., ₱20, ₱123)
-- Downpayment, installment, or monthly payment listings
-- Bypassed, iCloud-locked, MDM, GPP, or carrier-locked units
-- Cracked screen/LCD, green/pink line, or broken/for-parts units
-- Brand-new sealed retail store prices
-
-Return 3 to 5 clean, openline/factory-unlocked secondhand listings with their exact PHP price, title, short condition note, source (e.g. Carousell PH), and listing URL.`;
-
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.5-flash-lite',
-    contents: prompt,
-    config: {
-      tools: [{ googleSearch: {} }],
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          comps: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                price: { type: Type.NUMBER },
-                condition: { type: Type.STRING },
-                source: { type: Type.STRING },
-                url: { type: Type.STRING },
-              },
-              required: ['title', 'price', 'condition', 'source', 'url'],
-            },
-          },
-        },
-        required: ['comps'],
-      },
-    },
-  });
-
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as { comps?: unknown };
-  const comps = sanitizeComps(parsed.comps);
-
-  if (comps.length === 0) {
-    throw new Error(`No clean secondhand PH listings found for ${queryLabel}.`);
+  // Tier 2: Keyless Tavily
+  try {
+    const tavilyComps = await fetchTier2TavilyKeyless(query, fallbackBase);
+    if (tavilyComps.length >= 2) {
+      return {
+        mintBase: computeMedianRounded100(tavilyComps.map((c) => c.price)),
+        comps: tavilyComps,
+        source: 'tavily',
+        fetchedAt,
+      };
+    }
+  } catch {
+    // Fall through to Tier 3
   }
 
-  const mintBase = computeMedianRounded100(comps.map((c) => c.price));
+  // Tier 3: Optional Free-Tier Env Keys (TAVILY_API_KEY / EXA_API_KEY)
+  const tavilyKey = process.env.TAVILY_API_KEY?.trim();
+  if (tavilyKey) {
+    try {
+      const comps = await fetchTier2TavilyKeyless(query, fallbackBase, tavilyKey);
+      if (comps.length >= 2) {
+        return {
+          mintBase: computeMedianRounded100(comps.map((c) => c.price)),
+          comps,
+          source: 'tavily',
+          fetchedAt,
+        };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  const exaKey = process.env.EXA_API_KEY?.trim();
+  if (exaKey) {
+    try {
+      const comps = await fetchTier3Exa(query, fallbackBase, exaKey);
+      if (comps.length >= 2) {
+        return {
+          mintBase: computeMedianRounded100(comps.map((c) => c.price)),
+          comps,
+          source: 'exa',
+          fetchedAt,
+        };
+      }
+    } catch {
+      // Fall through
+    }
+  }
+
+  // Tier 4: Guaranteed Static Fallback
   return {
-    mintBase,
-    comps,
-    fetchedAt: new Date().toISOString(),
+    mintBase: Math.max(500, Math.round(fallbackBase / 100) * 100),
+    comps: [],
+    source: 'fallback',
+    fetchedAt,
   };
 }
 
 export default async function handler(
   req: {
     method?: string;
-    body?: { brand?: unknown; model?: unknown; storage?: unknown };
+    query?: Record<string, string | string[] | undefined>;
   },
   res: {
+    setHeader: (name: string, value: string) => void;
     status: (code: number) => { json: (body: unknown) => void };
   }
 ) {
-  if (req.method !== 'POST') {
+  if (req.method !== 'GET') {
     res.status(405).json({ error: 'Method not allowed' });
     return;
   }
 
-  const brand = typeof req.body?.brand === 'string' ? req.body.brand.trim() : '';
-  const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
-  const storage =
-    typeof req.body?.storage === 'string' ? req.body.storage.trim() : '';
+  const pick = (key: string): string => {
+    const val = req.query?.[key];
+    return Array.isArray(val) ? (val[0] ?? '').trim() : (val ?? '').trim();
+  };
+
+  const brand = pick('brand');
+  const model = pick('model');
+  const storage = pick('storage');
+  const fallbackBase = Number(pick('fallbackBase')) || 0;
+  const isRefresh = pick('refresh') === '1';
 
   if (!brand || !model || !storage) {
     res.status(400).json({ error: 'brand, model, and storage are required.' });
     return;
   }
 
-  try {
-    const result = await fetchLivePhPrice({ brand, model, storage });
-    res.status(200).json(result);
-  } catch (err) {
-    const message =
-      err instanceof Error ? err.message : 'Failed to fetch live PH market price.';
-    res.status(502).json({ error: message });
+  if (!isRefresh) {
+    res.setHeader(
+      'Cache-Control',
+      'public, s-maxage=86400, stale-while-revalidate=43200'
+    );
+  } else {
+    res.setHeader('Cache-Control', 'no-store');
   }
+
+  const result = await fetchLivePhPrice({ brand, model, storage, fallbackBase });
+  res.status(200).json(result);
 }
