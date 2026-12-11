@@ -211,7 +211,7 @@ export const PHONE_CATALOG: PhoneModel[] = [
     tier: 'FLAGSHIP',
     screenType: 'OLED',
     storages: [
-      { size: '128GB', baseMarketPricePhp: 24800 },
+      { size: '128GB', baseMarketPricePhp: 22500 },
       { size: '256GB', baseMarketPricePhp: 27500 },
       { size: '512GB', baseMarketPricePhp: 29800 },
       { size: '1TB', baseMarketPricePhp: 31800 },

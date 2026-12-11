@@ -19,7 +19,24 @@ const PHP_PRICE_RE =
   /(?:₱|PHP|\bP)\s?([1-9]\d{0,2}(?:,\d{3})+|\d{4,6})\b/gi;
 
 const EXCLUDED_KEYWORDS_RE =
-  /\b(bypass|icloud|mdm|for\s*parts|basag|cracked|issue|no\s*face\s*id|downpayment|dp\s*only|monthly|installment|brand\s*new|sealed|power\s*mac|beyond\s*the\s*box|case\s*only|tempered|box\s*only)\b/i;
+  /\b(bypass|icloud|mdm|for\s*parts|basag|cracked|issue|no\s*face\s*id|downpayment|dp\s*only|monthly|installment|brand\s*new|sealed|power\s*mac|beyond\s*the\s*box|case\s*only|tempered|box\s*only|years?\s*ago)\b/i;
+
+const ALL_STORAGES = ['64gb', '128gb', '256gb', '512gb', '1tb', '2tb'];
+
+function hasConflictingStorage(text: string, targetStorage: string): boolean {
+  const normalizedTarget = targetStorage.toLowerCase().replace(/\s+/g, '');
+  const lower = text.toLowerCase();
+  for (const s of ALL_STORAGES) {
+    if (s === normalizedTarget) continue;
+    const num = s.replace(/(gb|tb)$/, '');
+    const unit = s.endsWith('tb') ? 'tb' : 'gb';
+    const re = new RegExp(`\\b${num}\\s*${unit}\\b`, 'i');
+    if (re.test(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function decodeHtml(input: string): string {
   return input
@@ -36,14 +53,18 @@ function decodeHtml(input: string): string {
 
 function extractValidPhpPrice(
   text: string,
-  fallbackBase: number
+  fallbackBase: number,
+  targetStorage: string
 ): number | null {
   if (EXCLUDED_KEYWORDS_RE.test(text)) {
     return null;
   }
+  if (targetStorage && hasConflictingStorage(text, targetStorage)) {
+    return null;
+  }
 
-  const minPrice = fallbackBase > 0 ? fallbackBase * 0.55 : 1000;
-  const maxPrice = fallbackBase > 0 ? fallbackBase * 1.45 : 300000;
+  const minPrice = fallbackBase > 0 ? fallbackBase * 0.82 : 1000;
+  const maxPrice = fallbackBase > 0 ? fallbackBase * 1.18 : 300000;
 
   PHP_PRICE_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -93,11 +114,12 @@ function normalizeDdgUrl(rawHref: string): string {
 
 async function fetchTier1DuckDuckGo(
   query: string,
-  fallbackBase: number
+  fallbackBase: number,
+  targetStorage: string
 ): Promise<LiveMarketComp[]> {
   const url = `https://html.duckduckgo.com/html/?q=site%3Acarousell.ph+${encodeURIComponent(
-    query
-  )}+php`;
+    `${query} php ("days ago" OR "hours ago" OR "2026")`
+  )}`;
   const resp = await fetch(url, {
     method: 'GET',
     signal: AbortSignal.timeout(7000),
@@ -125,7 +147,11 @@ async function fetchTier1DuckDuckGo(
       /<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>|<div[^>]+class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/div>/i
     );
     const snippet = decodeHtml(snippetMatch?.[1] || snippetMatch?.[2] || '');
-    const price = extractValidPhpPrice(`${title} ${snippet}`, fallbackBase);
+    const price = extractValidPhpPrice(
+      `${title} ${snippet}`,
+      fallbackBase,
+      targetStorage
+    );
 
     if (price !== null && title) {
       comps.push({
@@ -143,6 +169,7 @@ async function fetchTier1DuckDuckGo(
 async function fetchTier2TavilyKeyless(
   searchQuery: string,
   fallbackBase: number,
+  targetStorage: string,
   apiKey?: string
 ): Promise<LiveMarketComp[]> {
   const headers: Record<string, string> = {
@@ -174,7 +201,11 @@ async function fetchTier2TavilyKeyless(
     const title = (item.title ?? '').trim();
     const content = (item.content ?? '').trim();
     const url = (item.url ?? '').trim();
-    const price = extractValidPhpPrice(`${title} ${content}`, fallbackBase);
+    const price = extractValidPhpPrice(
+      `${title} ${content}`,
+      fallbackBase,
+      targetStorage
+    );
     if (price !== null && title) {
       let source = 'PH Market';
       try {
@@ -199,6 +230,7 @@ async function fetchTier2TavilyKeyless(
 async function fetchTier3Exa(
   query: string,
   fallbackBase: number,
+  targetStorage: string,
   apiKey: string
 ): Promise<LiveMarketComp[]> {
   const resp = await fetch('https://api.exa.ai/search', {
@@ -225,7 +257,11 @@ async function fetchTier3Exa(
     const title = (item.title ?? '').trim();
     const text = (item.text ?? '').trim();
     const url = (item.url ?? '').trim();
-    const price = extractValidPhpPrice(`${title} ${text}`, fallbackBase);
+    const price = extractValidPhpPrice(
+      `${title} ${text}`,
+      fallbackBase,
+      targetStorage
+    );
     if (price !== null && title) {
       comps.push({
         title,
@@ -251,7 +287,11 @@ export async function fetchLivePhPrice(params: {
 
   // Tier 1: Keyless DuckDuckGo HTML
   try {
-    const ddgComps = await fetchTier1DuckDuckGo(query, fallbackBase);
+    const ddgComps = await fetchTier1DuckDuckGo(
+      query,
+      fallbackBase,
+      params.storage
+    );
     if (ddgComps.length >= 2) {
       return {
         mintBase: computeMedianRounded100(ddgComps.map((c) => c.price)),
@@ -264,19 +304,25 @@ export async function fetchLivePhPrice(params: {
     // Fall through to Tier 2
   }
 
-  // Tier 2: Keyless Tavily (broadened queries)
+  // Tier 2: Keyless Tavily (broadened queries with recency)
   const tavilyQueries = [
+    `site:carousell.ph ${query} php ("days ago" OR "hours ago" OR "2026")`,
     `site:carousell.ph ${query} php`,
     `${query} secondhand price philippines php`,
-    `site:carousell.ph ${params.brand} ${params.model} php`,
   ];
 
   for (const tq of tavilyQueries) {
     try {
-      const tavilyComps = await fetchTier2TavilyKeyless(tq, fallbackBase);
+      const tavilyComps = await fetchTier2TavilyKeyless(
+        tq,
+        fallbackBase,
+        params.storage
+      );
       if (tavilyComps.length >= 2) {
         return {
-          mintBase: computeMedianRounded100(tavilyComps.map((c) => c.price)),
+          mintBase: computeMedianRounded100(
+            tavilyComps.map((c) => c.price)
+          ),
           comps: tavilyComps,
           source: 'tavily',
           fetchedAt,
@@ -290,29 +336,37 @@ export async function fetchLivePhPrice(params: {
   // Tier 3: Optional Free-Tier Env Keys (TAVILY_API_KEY / EXA_API_KEY)
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
   if (tavilyKey) {
-    try {
-      const comps = await fetchTier2TavilyKeyless(
-        `site:carousell.ph ${query} php`,
-        fallbackBase,
-        tavilyKey
-      );
-      if (comps.length >= 2) {
-        return {
-          mintBase: computeMedianRounded100(comps.map((c) => c.price)),
-          comps,
-          source: 'tavily',
-          fetchedAt,
-        };
+    for (const tq of tavilyQueries) {
+      try {
+        const comps = await fetchTier2TavilyKeyless(
+          tq,
+          fallbackBase,
+          params.storage,
+          tavilyKey
+        );
+        if (comps.length >= 2) {
+          return {
+            mintBase: computeMedianRounded100(comps.map((c) => c.price)),
+            comps,
+            source: 'tavily',
+            fetchedAt,
+          };
+        }
+      } catch {
+        // Try next query
       }
-    } catch {
-      // Fall through
     }
   }
 
   const exaKey = process.env.EXA_API_KEY?.trim();
   if (exaKey) {
     try {
-      const comps = await fetchTier3Exa(query, fallbackBase, exaKey);
+      const comps = await fetchTier3Exa(
+        query,
+        fallbackBase,
+        params.storage,
+        exaKey
+      );
       if (comps.length >= 2) {
         return {
           mintBase: computeMedianRounded100(comps.map((c) => c.price)),
