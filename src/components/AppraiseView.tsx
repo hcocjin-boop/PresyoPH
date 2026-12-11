@@ -1,13 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BatteryCharging,
   BookmarkCheck,
   Check,
+  ChevronDown,
   Copy,
+  ExternalLink,
   Minus,
   PackagePlus,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -40,6 +43,53 @@ import {
 } from '../types';
 import { ListingScanner } from './ListingScanner';
 import { ThemeToggle } from './ThemeToggle';
+
+interface LiveMarketComp {
+  title: string;
+  price: number;
+  condition: string;
+  source: string;
+  url: string;
+}
+
+interface LivePriceCacheEntry {
+  mintBase: number;
+  comps: LiveMarketComp[];
+  fetchedAt: string;
+}
+
+const LIVE_PRICE_CACHE_TTL_MS = 60 * 60 * 1000;
+
+function getLivePriceCacheKey(brand: string, model: string, storage: string): string {
+  return `presyoph_live_price_v1:${brand.toLowerCase()}:${model.toLowerCase()}:${storage.toLowerCase()}`;
+}
+
+function readLivePriceCache(key: string): LivePriceCacheEntry | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as LivePriceCacheEntry;
+    if (
+      typeof parsed?.mintBase === 'number' &&
+      parsed.mintBase > 0 &&
+      typeof parsed?.fetchedAt === 'string' &&
+      Date.now() - new Date(parsed.fetchedAt).getTime() < LIVE_PRICE_CACHE_TTL_MS
+    ) {
+      return parsed;
+    }
+  } catch {
+    // Ignore cache read errors
+  }
+  return null;
+}
+
+function writeLivePriceCache(key: string, entry: LivePriceCacheEntry): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(entry));
+  } catch {
+    // Ignore cache write errors
+  }
+}
 
 export interface AppraiseDraftState {
   selectedBrand: Brand;
@@ -145,10 +195,72 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
     ? draft.storageSize
     : activeCatalogModel.storages[0].size;
 
+  const [livePriceData, setLivePriceData] = useState<LivePriceCacheEntry | null>(null);
+  const [livePriceLoading, setLivePriceLoading] = useState(false);
+  const [livePriceError, setLivePriceError] = useState<string | null>(null);
+  const [compsExpanded, setCompsExpanded] = useState(false);
+
+  const fetchLivePrice = useCallback(
+    async (forceRefresh = false) => {
+      const brand = activeModel.brand;
+      const modelName = activeModel.name.trim();
+      const storage = activeStorageSize;
+      if (!brand || !modelName || !storage) return;
+
+      const cacheKey = getLivePriceCacheKey(brand, modelName, storage);
+      if (!forceRefresh) {
+        const cached = readLivePriceCache(cacheKey);
+        if (cached) {
+          setLivePriceData(cached);
+          setLivePriceError(null);
+          return;
+        }
+      }
+
+      setLivePriceLoading(true);
+      setLivePriceError(null);
+
+      try {
+        const resp = await fetch('/api/live-price', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ brand, model: modelName, storage }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || typeof data?.mintBase !== 'number') {
+          throw new Error(data?.error || 'Live price unavailable');
+        }
+        const entry: LivePriceCacheEntry = {
+          mintBase: data.mintBase,
+          comps: Array.isArray(data.comps) ? data.comps : [],
+          fetchedAt:
+            typeof data.fetchedAt === 'string'
+              ? data.fetchedAt
+              : new Date().toISOString(),
+        };
+        writeLivePriceCache(cacheKey, entry);
+        setLivePriceData(entry);
+      } catch (err) {
+        setLivePriceData(null);
+        setLivePriceError(
+          err instanceof Error ? err.message : 'Using static fallback'
+        );
+      } finally {
+        setLivePriceLoading(false);
+      }
+    },
+    [activeModel.brand, activeModel.name, activeStorageSize]
+  );
+
+  useEffect(() => {
+    void fetchLivePrice(false);
+  }, [fetchLivePrice]);
+
   const valuation = useMemo(() => {
     return calculatePhPhonePrice({
       model: activeModel,
       storageSize: activeStorageSize,
+      overrideBaseMarketPricePhp: livePriceData?.mintBase,
       variant: draft.variant,
       batteryHealth: draft.batteryHealth,
       isBatteryBoostedOrUnknown: draft.isBatteryBoostedOrUnknown,
@@ -158,7 +270,7 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
       hasBoxAndReceipt: draft.hasBoxAndReceipt,
       hasOriginalChargerOrCable: draft.hasOriginalChargerOrCable,
     });
-  }, [activeModel, activeStorageSize, draft]);
+  }, [activeModel, activeStorageSize, draft, livePriceData?.mintBase]);
 
   const handleSelectBrand = (brand: Brand) => {
     const models = PHONE_CATALOG.filter((m) => m.brand === brand);
@@ -461,9 +573,44 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
       {/* Key Spread Metrics */}
       <div className="grid grid-cols-3 gap-3 mt-4 py-3 border-y border-slate-100 dark:border-slate-800 text-xs">
         <div>
-          <span className="text-slate-500 dark:text-slate-400 block">Mint Base</span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-slate-500 dark:text-slate-400">Mint Base</span>
+            <button
+              type="button"
+              onClick={() => void fetchLivePrice(true)}
+              disabled={livePriceLoading}
+              title="Refresh live PH market price"
+              aria-label="Refresh live PH market price"
+              className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${livePriceLoading ? 'animate-spin' : ''}`}
+              />
+            </button>
+          </div>
           <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100 mt-0.5 block">
             {formatPhp(valuation.baseValue)}
+          </span>
+          <span
+            title={livePriceError ?? undefined}
+            className={`inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+              livePriceLoading
+                ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300'
+                : livePriceData
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            {livePriceLoading
+              ? 'Updating...'
+              : livePriceData
+              ? `Live PH Market · ${new Date(
+                  livePriceData.fetchedAt
+                ).toLocaleTimeString('en-PH', {
+                  hour: 'numeric',
+                  minute: '2-digit',
+                })}`
+              : 'Static Fallback'}
           </span>
         </div>
         <div>
@@ -530,6 +677,58 @@ export const AppraiseView: React.FC<AppraiseViewProps> = ({
                 </span>
               </div>
             ))
+          )}
+
+          {livePriceData && livePriceData.comps.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setCompsExpanded((prev) => !prev)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-slate-700 dark:text-slate-300 py-1 cursor-pointer"
+              >
+                <span>Live Market Comps ({livePriceData.comps.length})</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform ${
+                    compsExpanded ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+              {compsExpanded && (
+                <div className="mt-1.5 space-y-1.5">
+                  {livePriceData.comps.map((comp, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 p-2 text-[11px]"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-medium text-slate-800 dark:text-slate-200 line-clamp-1">
+                          {comp.title}
+                        </span>
+                        <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100 shrink-0">
+                          {formatPhp(comp.price)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 mt-1 text-slate-500 dark:text-slate-400">
+                        <span className="truncate">
+                          {comp.source} · {comp.condition}
+                        </span>
+                        {comp.url && (
+                          <a
+                            href={comp.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-sky-700 dark:text-sky-400 hover:underline shrink-0"
+                          >
+                            <span>View</span>
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

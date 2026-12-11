@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { fetchLivePhPrice } from './api/live-price';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -130,6 +131,29 @@ ${CATALOG_REFERENCE}
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
+
+  app.post('/api/live-price', async (req, res) => {
+    const brand = typeof req.body?.brand === 'string' ? req.body.brand.trim() : '';
+    const model = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+    const storage =
+      typeof req.body?.storage === 'string' ? req.body.storage.trim() : '';
+
+    if (!brand || !model || !storage) {
+      res.status(400).json({ error: 'brand, model, and storage are required.' });
+      return;
+    }
+
+    try {
+      const result = await fetchLivePhPrice({ brand, model, storage });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Failed to fetch live PH market price.';
+      res.status(502).json({ error: message });
+    }
+  });
 
   app.post('/api/appraise-listing', async (req, res) => {
     try {

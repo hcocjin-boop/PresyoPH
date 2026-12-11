@@ -71,6 +71,7 @@ export interface PhoneModel {
 export interface ValuationInput {
   model: PhoneModel;
   storageSize: string;
+  overrideBaseMarketPricePhp?: number;
   variant: VariantRegion;
   batteryHealth: number; // 50 - 100
   isBatteryBoostedOrUnknown: boolean;

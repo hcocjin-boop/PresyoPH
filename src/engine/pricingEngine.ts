@@ -103,7 +103,10 @@ export function calculatePhPhonePrice(input: ValuationInput): ValuationResult {
     input.model.storages.find((s) => s.size === input.storageSize) ||
     input.model.storages[0];
 
-  const baseValue = storageObj.baseMarketPricePhp;
+  const baseValue =
+    input.overrideBaseMarketPricePhp && input.overrideBaseMarketPricePhp > 0
+      ? Math.round(input.overrideBaseMarketPricePhp)
+      : storageObj.baseMarketPricePhp;
   let adjustedPrice = baseValue;
   const breakdown: BreakdownLine[] = [];
   const warnings: string[] = [];
